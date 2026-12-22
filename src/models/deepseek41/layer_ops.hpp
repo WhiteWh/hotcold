@@ -29,6 +29,15 @@ inline bool layer_is_exl3(const ExpertLayer& el) {
         if (is_exl3_type(t)) return true;
     return false;
 }
+// True when some expert of the layer runs on the native (GGUF block) kernels with q8_1 activations.
+inline bool layer_has_native(const ExpertLayer& el) {
+    if (!el.has_per_expert()) return !is_exl3_type(el.gu_type);
+    for (int t : el.expert_gu_type)
+        if (!is_exl3_type(t)) return true;
+    return false;
+}
+// hotcold: a v8 layer whose experts mix the two kernel families (hot experts native, cold ones EXL3/STQ).
+inline bool layer_is_mixed(const ExpertLayer& el) { return layer_is_exl3(el) && layer_has_native(el); }
 
 // The latest index source at or below layer il (-1 before the first).
 inline int index_source(int il) {

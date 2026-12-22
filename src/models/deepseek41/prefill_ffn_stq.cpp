@@ -55,6 +55,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     // offloadable experts; under ~64 tokens the per-layer x-copy and return cost more than parallel products save
     StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl) : nullptr;
     if (sp && T > sp->max_tokens()) sp = nullptr;
+    if (sp && layer_is_mixed(el)) {   // hotcold: the second card's prompt share runs EXL3/STQ blobs only
+        err = "deepseek41: layer " + std::to_string(il) + " mixes native and EXL3/STQ experts, which a second card cannot run";
+        return false;
+    }
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
     const int buf = il & 1;
@@ -83,6 +87,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         bool early = false;
         bool peer_on_main = false;
         bool from_ram = true;
+        bool native = false;   // hotcold: a mixed layer's native (GGUF block) expert: dequantized by iq_dequant_*
     };
     std::vector<ActiveExp> res_small, other, peer_list, ram_list;
     double main_bytes = 0;
@@ -91,7 +96,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         ActiveExp ae;
         ae.e = e;
         ae.ne = (int64_t) by[(size_t) e].size();
-        ae.L = kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
+        ae.native = !is_exl3_type(el.gu_type_of(e));
+        ae.L = ae.native ? kernels::native_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff)
+                         : kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
         ae.ebytes = el.blob_size(e);
         if (ae.L.bytes != ae.ebytes) {
             err = "deepseek41: layer " + std::to_string(il) + " expert " + std::to_string(e) +
@@ -127,7 +134,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.push_back(ae);
             continue;
         }
-        if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+        if (!ae.native && ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
             other.push_back(ae);
@@ -497,7 +504,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
         // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
-        if (ne <= kStqFusedRows) {
+        if (ne <= kStqFusedRows && !ae.native) {
             if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
             const size_t pslot = (size_t) buf * (size_t) NE + i;
             StqFusedPlan& hp = h_fused_plan_[pslot];
@@ -515,8 +522,14 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         const int d = (int) (stq_dq_seq_++ & 1);
         if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
         cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
-        kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
-        kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        if (ae.native) {   // hotcold: the same interleaved gate/up and n_embd x n_ff down fp16 as exl3_dequant_*
+            const uint8_t* b = (const uint8_t*) blob_dev;
+            kernels::iq_dequant_gu_f16(L.gu_type, b, b + L.up_off, ff, n, dq_gu_[d], dq_st_, nullptr, L.up_type);
+            kernels::iq_dequant_f16(L.d_type, b + L.down_off, (int64_t) n * ff, dq_dn_[d], dq_st_);
+        } else {
+            kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
+            kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        }
         cudaEventRecord(dq_done_[d], dq_st_);
         if (staged) cudaEventRecord(staged->done, dq_st_);
 

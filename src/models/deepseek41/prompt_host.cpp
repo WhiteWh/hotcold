@@ -29,6 +29,9 @@ uint64_t staged_stride(const ExpertLayer& e) {
     };
     take(e.gu_type);
     take(e.d_type);
+    // hotcold: a mixed v8 layer's experts carry both families' block sizes
+    for (int t : e.expert_gu_type) take(t);
+    for (int t : e.expert_d_type) take(t);
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
